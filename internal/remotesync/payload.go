@@ -29,7 +29,9 @@ const (
 	payloadMagic = "P37SYNC1"
 	payloadTail  = "P37SEND1"
 	// MaxPayloadRaw 是单个 payload 分片解压后的字节上限（防解压炸弹）。
-	MaxPayloadRaw = 512 << 20
+	// 必须大于 MaxPackageBytes + 索引/尾开销：大应用卷的单个分片原始对象本身
+	// 就可能接近 512MB，若上限与分片上限相等会把合法包误判成损坏。
+	MaxPayloadRaw = 1 << 30
 )
 
 // payloadObject 是一个待打包对象（原始字节 + 类型）。

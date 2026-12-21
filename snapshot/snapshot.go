@@ -135,6 +135,11 @@ func Push(ctx context.Context, repoRoot string, cfg Config) (*PushResult, error)
 	if syncOpt.CompressLevel > 3 {
 		syncOpt.CompressLevel = 3
 	}
+	// 应用卷快照分片控制在 256MB 原始对象以内：恢复端整片解压需要成倍内存，
+	// 过大的单片会在宿主上造成不必要的内存峰值。
+	if syncOpt.MaxPackageBytes <= 0 || syncOpt.MaxPackageBytes > 256<<20 {
+		syncOpt.MaxPackageBytes = 256 << 20
+	}
 	m, err := remotesync.PrepareSnapshot(ctx, r, remote, syncOpt, true, cfg.Full, workspaces, treeIDs, repoFiles, captureRepoOwner(repoRoot))
 	if err != nil && !errors.Is(err, remotesync.ErrUpToDate) && !errors.Is(err, remotesync.ErrNothingToPackage) {
 		return nil, err
