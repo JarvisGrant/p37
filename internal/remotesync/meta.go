@@ -84,6 +84,15 @@ type PackageMeta struct {
 	// RepoFiles 是仓库根的小型控制文件（.p37/config.toml、.p37/repo.json、
 	// .p37/init.json、.p37ignore），恢复时原样写回，避免平台注入的配置/身份锚丢失。
 	RepoFiles map[string]string `json:"repo_files,omitempty"`
+	// RepoOwner 是仓库根（.p37）的属主 uid/gid；宿主以 root 恢复时用于还原
+	// guest 运行用户（如平台非 root 服务账号），非 root 恢复时忽略。
+	RepoOwner *MetaOwner `json:"repo_owner,omitempty"`
+}
+
+// MetaOwner 是快照保存的仓库属主。
+type MetaOwner struct {
+	UID int `json:"uid"`
+	GID int `json:"gid"`
 }
 
 // ReadMeta 读取并校验包目录内的 meta.json。

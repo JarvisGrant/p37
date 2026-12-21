@@ -129,7 +129,7 @@ func Push(ctx context.Context, repoRoot string, cfg Config) (*PushResult, error)
 	if err != nil {
 		return nil, err
 	}
-	m, err := remotesync.PrepareSnapshot(ctx, r, remote, rcfg.RemoteOptions(), true, cfg.Full, workspaces, treeIDs, repoFiles)
+	m, err := remotesync.PrepareSnapshot(ctx, r, remote, rcfg.RemoteOptions(), true, cfg.Full, workspaces, treeIDs, repoFiles, captureRepoOwner(repoRoot))
 	if err != nil && !errors.Is(err, remotesync.ErrUpToDate) && !errors.Is(err, remotesync.ErrNothingToPackage) {
 		return nil, err
 	}
@@ -351,6 +351,14 @@ func Restore(ctx context.Context, repoRoot string, cfg Config) (*RestoreResult, 
 			out.WorkspaceOK++
 		}
 		out.Workspaces = len(list)
+	}
+	if latestMeta != nil {
+		for _, rel := range []string{".p37", ".p37/tmp"} {
+			_ = os.Chmod(filepath.Join(repoRoot, filepath.FromSlash(rel)), 0o700)
+		}
+		if err := restoreRepoOwner(repoRoot, latestMeta.RepoOwner); err != nil {
+			return nil, fmt.Errorf("snapshot: 恢复属主失败: %w", err)
+		}
 	}
 	return out, nil
 }
