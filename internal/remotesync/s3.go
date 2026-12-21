@@ -84,6 +84,10 @@ func NewS3Remote(ctx context.Context, c S3Config) (*S3Remote, error) {
 		if c.Endpoint != "" {
 			o.BaseEndpoint = aws.String(c.Endpoint)
 		}
+		// OSS 的 S3 兼容层不接受 aws-chunked/checksum trailer（STREAMING-UNSIGNED-
+		// PAYLOAD-TRAILER）。仅在协议要求时才计算/校验校验和，保持普通 PutObject。
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
 	return &S3Remote{
 		client: client,

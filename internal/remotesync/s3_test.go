@@ -56,6 +56,12 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPut:
+		if strings.Contains(strings.ToLower(r.Header.Get("Content-Encoding")), "aws-chunked") ||
+			r.Header.Get("x-amz-trailer") != "" || r.Header.Get("x-amz-sdk-checksum-algorithm") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><Error><Code>NotImplemented</Code><Message>Aws MultiChunkedEncoding STREAMING-UNSIGNED-PAYLOAD-TRAILER is not supported.</Message></Error>`))
+			return
+		}
 		if f.rejectConditional && (r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "") {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte(`<?xml version="1.0"?><Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>`))
