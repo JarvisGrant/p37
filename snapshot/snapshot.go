@@ -129,7 +129,13 @@ func Push(ctx context.Context, repoRoot string, cfg Config) (*PushResult, error)
 	if err != nil {
 		return nil, err
 	}
-	m, err := remotesync.PrepareSnapshot(ctx, r, remote, rcfg.RemoteOptions(), true, cfg.Full, workspaces, treeIDs, repoFiles, captureRepoOwner(repoRoot))
+	// 快照是应用卷归档热路径：CAS 对象本身已压缩，整包再按 zstd 9 重压会让
+	// 数百 MB 应用卷归档耗时数分钟并触及宿主 10 分钟超时；限制在 3 级兼顾体积与速度。
+	ropt := rcfg.RemoteOptions()
+	if ropt.CompressLevel > 3 {
+		ropt.CompressLevel = 3
+	}
+	m, err := remotesync.PrepareSnapshot(ctx, r, remote, ropt, true, cfg.Full, workspaces, treeIDs, repoFiles, captureRepoOwner(repoRoot))
 	if err != nil && !errors.Is(err, remotesync.ErrUpToDate) && !errors.Is(err, remotesync.ErrNothingToPackage) {
 		return nil, err
 	}
