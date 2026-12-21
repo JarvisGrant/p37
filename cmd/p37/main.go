@@ -77,6 +77,8 @@ const usage = `p37 —— AI 原生版本控制系统
   sync <root> fetch                       下载远端包并导入对象（不移动 head）
   sync <root> pull                        fetch + 仅快进本地 head
   sync <root> prune [--local] [--remote]  清理已上传的本地包 / 远端旧包
+  snapshot <root> push|restore [--endpoint ... --region ... --bucket ... --prefix ...]
+                                 内容寻址快照：增量推送全部 line/版本与活跃工作区，或恢复快照
 
 多仓库维护：
   p37 --root /srv/repos repo list [--json]
@@ -247,6 +249,8 @@ func dispatch(cmd, root string, args []string, out, errw io.Writer) int {
 		return cmdBlame(root, args, out, errw)
 	case "sync":
 		return cmdSync(root, args, out, errw)
+	case "snapshot":
+		return cmdSnapshot(root, args, out, errw)
 	default:
 		fmt.Fprintf(errw, "未知命令 %q\n\n%s", cmd, usage)
 		return 2

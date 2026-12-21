@@ -24,21 +24,24 @@ type Part struct {
 
 // Manifest 是一个同步增量包的清单（落盘为 manifest.json，人可读）。
 type Manifest struct {
-	Format        int      `json:"format"`
-	ID            string   `json:"id"`
-	Kind          string   `json:"kind"` // checkpoint | delta
-	BaseVersion   string   `json:"base_version"`
-	ResultVersion string   `json:"result_version"`
-	Epoch         uint64   `json:"epoch"`
-	CreatedTS     int64    `json:"created_ts"`
-	ObjectCount   int      `json:"object_count"`
-	RawBytes      int64    `json:"raw_bytes"`
-	PayloadBytes  int64    `json:"payload_bytes"`
-	PayloadHash   string   `json:"payload_hash"`
-	MetaBytes     int64    `json:"meta_bytes"`
-	MetaHash      string   `json:"meta_hash"`
-	Versions      []string `json:"versions"`
-	Parts         []Part   `json:"parts"`
+	Format        int    `json:"format"`
+	ID            string `json:"id"`
+	Kind          string `json:"kind"` // checkpoint | delta
+	BaseVersion   string `json:"base_version"`
+	ResultVersion string `json:"result_version"`
+	Epoch         uint64 `json:"epoch"`
+	CreatedTS     int64  `json:"created_ts"`
+	ObjectCount   int    `json:"object_count"`
+	RawBytes      int64  `json:"raw_bytes"`
+	PayloadBytes  int64  `json:"payload_bytes"`
+	PayloadHash   string `json:"payload_hash"`
+	// ClosureBytes 是本次快照完整闭包在当前对象存储中的压缩后总字节数
+	// （用于平台展示用户数据大小；不参与包 ID 计算）。
+	ClosureBytes int64    `json:"closure_bytes,omitempty"`
+	MetaBytes    int64    `json:"meta_bytes"`
+	MetaHash     string   `json:"meta_hash"`
+	Versions     []string `json:"versions"`
+	Parts        []Part   `json:"parts"`
 }
 
 // ManifestName 是清单文件名。
@@ -72,7 +75,10 @@ func (m *Manifest) Verify() error {
 		return fmt.Errorf("%w: 缺少 result_version", ErrCorruptPackage)
 	}
 	if len(m.Parts) == 0 {
-		return fmt.Errorf("%w: 没有 payload 分片", ErrCorruptPackage)
+		// 仅携带工作区元数据、没有新对象的增量包允许 parts 为空。
+		if m.ObjectCount != 0 || m.PayloadBytes != 0 || m.RawBytes != 0 {
+			return fmt.Errorf("%w: 没有 payload 分片但对象统计非零", ErrCorruptPackage)
+		}
 	}
 	if m.MetaHash == "" || m.MetaBytes <= 0 {
 		return fmt.Errorf("%w: 缺少 meta.json 信息", ErrCorruptPackage)

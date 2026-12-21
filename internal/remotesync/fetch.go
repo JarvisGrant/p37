@@ -41,6 +41,7 @@ func Fetch(ctx context.Context, r *repo.Repo, remote Remote, opt Options) (*Fetc
 	if err != nil {
 		return nil, err
 	}
+	manifests := make([]*Manifest, 0, len(ids))
 	byResult := make(map[string]*Manifest, len(ids))
 	for _, id := range ids {
 		m, err := remote.GetManifest(ctx, id)
@@ -50,6 +51,7 @@ func Fetch(ctx context.Context, r *repo.Repo, remote Remote, opt Options) (*Fetc
 		if err := m.Verify(); err != nil {
 			return nil, err
 		}
+		manifests = append(manifests, m)
 		byResult[m.ResultVersion] = m
 	}
 
@@ -57,9 +59,8 @@ func Fetch(ctx context.Context, r *repo.Repo, remote Remote, opt Options) (*Fetc
 	var need []*Manifest
 	if len(ref.Lines) > 0 {
 		// 多 line：ref.Head 只是 default line，其他 line 的版本不在 head 链上。
-		// 本轮同步包是全量 checkpoint，因此直接按创建时间应用全部远端包。
-		need = make([]*Manifest, 0, len(byResult))
-		for _, m := range byResult {
+		// 多 line 包按创建时间顺序应用（增量包的 ResultVersion 可能不变）。
+		for _, m := range manifests {
 			if manifestVersionsLocal(r, m) {
 				continue
 			}

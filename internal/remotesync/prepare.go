@@ -1,6 +1,7 @@
 package remotesync
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -160,6 +161,253 @@ func prepareLocked(r *repo.Repo, opt Options, force, full bool) (*Manifest, erro
 	}
 	m.ID = ComputeID(m)
 
+	dir := filepath.Join(opt.Outbox, m.ID)
+	if err := os.RemoveAll(dir); err != nil {
+		return nil, err
+	}
+	if err := m.WriteDir(dir, metaBytes, built.bodies); err != nil {
+		return nil, err
+	}
+	if err := r.DB.InsertPackage(meta.PackageRow{
+		ID: m.ID, Kind: m.Kind, BaseVersion: m.BaseVersion,
+		ResultVersion: m.ResultVersion, Epoch: m.Epoch, CreatedTS: m.CreatedTS,
+		ObjectCount: m.ObjectCount, ByteSize: m.PayloadBytes,
+		LocalPath: dir, Uploaded: false,
+	}); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// PrepareSnapshot 生成应用卷快照同步包（增量或全量 checkpoint）。
+//
+// 与 Prepare 的区别：
+//   - 支持多 line：base 对象闭包取远端 ref 中各 line head 与上次工作区树；
+//   - 可附带工作区快照元数据及其树根对象；
+//   - 只有元数据变化、没有新对象时也生成合法的空 payload 包。
+func PrepareSnapshot(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID) (*Manifest, error) {
+	opt = opt.withDefaults(r.Root)
+	var out *Manifest
+	err := r.WithExclusive(func() error {
+		m, err := prepareSnapshotLocked(ctx, r, remote, opt, force, full, workspaces, workspaceTrees)
+		if err != nil {
+			return err
+		}
+		out = m
+		return nil
+	})
+	return out, err
+}
+
+func prepareSnapshotLocked(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID) (*Manifest, error) {
+	// 本地所有未删除 line 的 head。
+	ls, err := r.Lines()
+	if err != nil {
+		return nil, err
+	}
+	var roots []hash.ID
+	for i := range ls {
+		if ls[i].Head.IsZero() {
+			continue
+		}
+		roots = append(roots, ls[i].Head)
+	}
+	if len(roots) == 0 {
+		if h, ok, herr := r.Head(); herr == nil && ok && !h.IsZero() {
+			roots = append(roots, h)
+		}
+	}
+	if len(roots) == 0 {
+		return nil, fmt.Errorf("remotesync: 主干尚未初始化")
+	}
+	currentVersions, err := reachableVersions(r, roots)
+	if err != nil {
+		return nil, err
+	}
+	currentSet, err := collectVersionObjects(r, currentVersions)
+	if err != nil {
+		return nil, err
+	}
+	if err := collectTreeRoots(r, workspaceTrees, currentSet); err != nil {
+		return nil, fmt.Errorf("remotesync: 读取工作区快照树失败: %w", err)
+	}
+	var closureBytes int64
+	for k := range currentSet {
+		if _, sz, herr := r.Store.HeadTyped(k.Type, k.ID); herr == nil {
+			closureBytes += sz
+		}
+	}
+
+	var ref Ref
+	if remote != nil {
+		ref, err = remote.GetRef(ctx)
+		if err != nil && !errors.Is(err, ErrNoRef) {
+			return nil, err
+		}
+	}
+	fullMode := full
+	baseSet := map[cas.ObjectKey]bool{}
+	baseVersions := map[hash.ID]bool{}
+	if !fullMode {
+		var baseRoots []hash.ID
+		if len(ref.Lines) > 0 {
+			for _, lr := range ref.Lines {
+				if lr.DeletedTS != 0 || lr.Head == "" {
+					continue
+				}
+				id, perr := hash.Parse(lr.Head)
+				if perr != nil {
+					fullMode = true
+					break
+				}
+				if !id.IsZero() {
+					baseRoots = append(baseRoots, id)
+				}
+			}
+		} else if ref.Head != "" {
+			if id, perr := hash.Parse(ref.Head); perr == nil && !id.IsZero() {
+				baseRoots = append(baseRoots, id)
+			}
+		}
+		if len(baseRoots) == 0 && len(ref.WorkspaceTrees) == 0 {
+			fullMode = true
+		}
+		if !fullMode {
+			for _, id := range baseRoots {
+				if _, verr := r.DB.GetVersion(id); verr != nil {
+					fullMode = true // 本地缺少远端基准版本，退回 checkpoint 保证可恢复
+					break
+				}
+			}
+		}
+		if !fullMode {
+			bv, berr := reachableVersions(r, baseRoots)
+			if berr != nil {
+				return nil, berr
+			}
+			for _, v := range bv {
+				baseVersions[v] = true
+			}
+			bset, cerr := collectVersionObjects(r, bv)
+			if cerr != nil {
+				fullMode = true
+			} else {
+				baseSet = bset
+				var wr []hash.ID
+				for _, s := range ref.WorkspaceTrees {
+					id, perr := hash.Parse(s)
+					if perr != nil {
+						fullMode = true
+						break
+					}
+					wr = append(wr, id)
+				}
+				if !fullMode {
+					if werr := collectTreeRoots(r, wr, baseSet); werr != nil {
+						fullMode = true
+					}
+				}
+			}
+		}
+	}
+	if fullMode {
+		baseSet = map[cas.ObjectKey]bool{}
+		baseVersions = map[hash.ID]bool{}
+	}
+
+	newVersions := make([]hash.ID, 0, len(currentVersions))
+	for _, v := range currentVersions {
+		if fullMode || !baseVersions[v] {
+			newVersions = append(newVersions, v)
+		}
+	}
+	newSet := make(map[cas.ObjectKey]bool, len(currentSet))
+	for k := range currentSet {
+		if fullMode || !baseSet[k] {
+			newSet[k] = true
+		}
+	}
+	keys := make([]cas.ObjectKey, 0, len(newSet))
+	for k := range newSet {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if c := keys[i].ID.String(); c != keys[j].ID.String() {
+			return c < keys[j].ID.String()
+		}
+		return keys[i].Type < keys[j].Type
+	})
+	var built *buildResult
+	if len(keys) == 0 {
+		built = &buildResult{bodies: map[string][]byte{}}
+	} else {
+		built, err = buildResultFor(r, keys, opt)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var payloadBytes int64
+	for _, p := range built.parts {
+		payloadBytes += p.Bytes
+	}
+	st, err := r.Status()
+	if err != nil {
+		return nil, err
+	}
+	pm, err := collectMeta(r, newVersions)
+	if err != nil {
+		return nil, err
+	}
+	pm.WorkspaceSnapshot = true
+	pm.Workspaces = workspaces
+	metaBytes, err := pm.Encode()
+	if err != nil {
+		return nil, err
+	}
+	def, _ := r.DB.DefaultLine()
+	resultHead, herr := r.DB.LineHead(def)
+	if herr != nil || resultHead.IsZero() {
+		if h, ok2, herr2 := r.Head(); herr2 == nil && ok2 {
+			resultHead = h
+		}
+	}
+	if resultHead.IsZero() {
+		return nil, fmt.Errorf("remotesync: 无法确定 result version")
+	}
+	baseVersion := hash.ID{}.String()
+	if ref.Head != "" {
+		// 即使是强制 checkpoint 也沿用远端当前 head 作为 base，便于 PushRef 做链校验；
+		// checkpoint 的增量语义由 Kind 决定，BaseVersion 只用于并发/链推进检查。
+		baseVersion = ref.Head
+	}
+	kind := "delta"
+	if fullMode {
+		kind = "checkpoint"
+	}
+	// 包按 CreatedTS 排序恢复；毫秒级时间戳可能相同，必须保证严格递增，
+	// 否则同一毫秒内连续推送的 delta/checkpoint 可能乱序。
+	createdTS := meta.NowMS()
+	if createdTS <= ref.TS {
+		createdTS = ref.TS + 1
+	}
+	m := &Manifest{
+		Format:        FormatVersion,
+		Kind:          kind,
+		BaseVersion:   baseVersion,
+		ResultVersion: resultHead.String(),
+		Epoch:         uint64(st.Epoch),
+		CreatedTS:     createdTS,
+		ObjectCount:   len(keys),
+		RawBytes:      built.raw,
+		PayloadBytes:  payloadBytes,
+		PayloadHash:   PayloadHash(built.parts),
+		ClosureBytes:  closureBytes,
+		MetaBytes:     int64(len(metaBytes)),
+		MetaHash:      hash.Sum(metaBytes).String(),
+		Versions:      versionStrings(newVersions),
+		Parts:         built.parts,
+	}
+	m.ID = ComputeID(m)
 	dir := filepath.Join(opt.Outbox, m.ID)
 	if err := os.RemoveAll(dir); err != nil {
 		return nil, err

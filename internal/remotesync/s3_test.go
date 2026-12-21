@@ -21,6 +21,8 @@ import (
 type fakeS3 struct {
 	mu   sync.Mutex
 	objs map[string][]byte // key -> body
+	// rejectConditional 模拟阿里云 OSS：PutObject 不支持 If-Match/If-None-Match。
+	rejectConditional bool
 }
 
 func newFakeS3() *fakeS3 { return &fakeS3{objs: map[string][]byte{}} }
@@ -54,6 +56,11 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodPut:
+		if f.rejectConditional && (r.Header.Get("If-Match") != "" || r.Header.Get("If-None-Match") != "") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`<?xml version="1.0"?><Error><Code>NotImplemented</Code><Message>A header you provided implies functionality that is not implemented.</Message></Error>`))
+			return
+		}
 		if im := r.Header.Get("If-Match"); im != "" {
 			if _, ok := f.objs[key]; !ok || im != f.etag(key) {
 				http.Error(w, "precondition failed", http.StatusPreconditionFailed)
@@ -259,5 +266,42 @@ func TestS3PushPull(t *testing.T) {
 	}
 	if got := readAt(t, b, mustHead(t, b), "a.txt"); got != "s3-e2e-2\n" {
 		t.Fatalf("a.txt = %q", got)
+	}
+}
+
+// TestS3RemoteOSSNoConditionalPut 覆盖阿里云 OSS 不支持 PutObject 条件头时的降级。
+func TestS3RemoteOSSNoConditionalPut(t *testing.T) {
+	ctx := context.Background()
+	remote, f := newTestS3Remote(t)
+	f.rejectConditional = true
+	next := remotesync.Ref{Head: "head1", Package: "pkg1", TS: 1}
+	if err := remote.UpdateRef(ctx, remotesync.Ref{}, next); err != nil {
+		t.Fatalf("create ref on OSS: %v", err)
+	}
+	got, err := remote.GetRef(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Head != "head1" || got.Generation != 0 {
+		t.Fatalf("ref = %+v", got)
+	}
+	next2 := remotesync.Ref{Head: "head2", Package: "pkg2", TS: 2, Generation: 1}
+	if err := remote.UpdateRef(ctx, got, next2); err != nil {
+		t.Fatalf("update ref on OSS: %v", err)
+	}
+	got2, err := remote.GetRef(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Head != "head2" {
+		t.Fatalf("ref2 = %+v", got2)
+	}
+	// 旧 expected 必须被拒绝。
+	if err := remote.UpdateRef(ctx, got, remotesync.Ref{Head: "head3"}); err != remotesync.ErrRemoteMoved {
+		t.Fatalf("expected ErrRemoteMoved, got %v", err)
+	}
+	// 创建已存在对象同样必须被拒绝。
+	if err := remote.UpdateRef(ctx, remotesync.Ref{}, remotesync.Ref{Head: "x"}); err != remotesync.ErrRemoteMoved {
+		t.Fatalf("expected ErrRemoteMoved on create existing, got %v", err)
 	}
 }

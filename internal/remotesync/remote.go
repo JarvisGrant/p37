@@ -19,6 +19,9 @@ type Ref struct {
 	DefaultLine  string             `json:"default_line,omitempty"`
 	Generation   int64              `json:"generation,omitempty"`
 	Lines        map[string]LineRef `json:"lines,omitempty"`
+	// WorkspaceTrees 是最近一次快照中包含的工作区树根 id 列表，用于下一次
+	// 增量推送计算 base 对象闭包（避免重复上传未变化的工作区内容）。
+	WorkspaceTrees []string `json:"workspace_trees,omitempty"`
 	// ETag 仅用于本地实现的条件写，不参与 JSON。
 	ETag string `json:"-"`
 }

@@ -47,6 +47,28 @@ type MetaJournal struct {
 	OpsJSON   string `json:"ops_json"`
 }
 
+// MetaWorkspace 是快照包中携带的工作区元数据。
+//
+// Tree 是该工作区在快照时刻的完整有效树（含未落地改动），恢复时直接作为
+// 新工作区的 base_tree，不恢复历史 op-log/conflict 表。
+type MetaWorkspace struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	ParentKind  string `json:"parent_kind"`
+	ParentID    string `json:"parent_id"`
+	Tree        string `json:"tree"`
+	BaseVersion string `json:"base_version"`
+	BaseLine    string `json:"base_line,omitempty"`
+	TaskDesc    string `json:"task_desc,omitempty"`
+	State       string `json:"state"`
+	Materialize string `json:"materialize"`
+	Hidden      bool   `json:"hidden,omitempty"`
+	Kind        string `json:"kind,omitempty"`
+	LandedTS    int64  `json:"landed_ts,omitempty"`
+	CreatedTS   int64  `json:"created_ts"`
+	UpdatedTS   int64  `json:"updated_ts"`
+}
+
 // PackageMeta 是包内需要写入元数据库的记录。
 //
 // 版本与血缘是**元数据**（真相在 SQLite），不是 CAS 对象：它们随包一起传，
@@ -55,6 +77,19 @@ type PackageMeta struct {
 	Format   int           `json:"format"`
 	Versions []MetaVersion `json:"versions"`
 	Journals []MetaJournal `json:"journals"`
+	// WorkspaceSnapshot 为 true 时表示该包由应用卷快照生成，Workspaces 是
+	// 快照时刻全部活跃工作区的完整列表（含空列表表示没有工作区）。
+	WorkspaceSnapshot bool            `json:"workspace_snapshot,omitempty"`
+	Workspaces        []MetaWorkspace `json:"workspaces,omitempty"`
+}
+
+// ReadMeta 读取并校验包目录内的 meta.json。
+func ReadMeta(dir string) (*PackageMeta, error) {
+	m, err := ReadManifest(dir)
+	if err != nil {
+		return nil, err
+	}
+	return readMeta(dir, m.MetaHash)
 }
 
 // collectMeta 从本地库收集这些版本（从旧到新）的记录与血缘。

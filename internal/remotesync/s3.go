@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -38,10 +39,17 @@ const (
 )
 
 // S3ConfigFromEnv 读取凭证并填充配置（endpoint/bucket/prefix 仍由调用方给）。
+// 显式传入的凭证优先，仅空字段回退环境变量。
 func S3ConfigFromEnv(c S3Config) S3Config {
-	c.AccessKey = os.Getenv(EnvAccessKey)
-	c.SecretKey = os.Getenv(EnvSecretKey)
-	c.SessionToken = os.Getenv(EnvSession)
+	if c.AccessKey == "" {
+		c.AccessKey = os.Getenv(EnvAccessKey)
+	}
+	if c.SecretKey == "" {
+		c.SecretKey = os.Getenv(EnvSecretKey)
+	}
+	if c.SessionToken == "" {
+		c.SessionToken = os.Getenv(EnvSession)
+	}
 	return c
 }
 
@@ -50,6 +58,8 @@ type S3Remote struct {
 	client *s3.Client
 	bucket string
 	prefix string
+	// condUnsupported 记录后端不支持 PutObject 条件头（如阿里云 OSS）。
+	condUnsupported atomic.Bool
 }
 
 // NewS3Remote 建立客户端。
@@ -231,57 +241,102 @@ func (s *S3Remote) GetRef(ctx context.Context) (Ref, error) {
 }
 
 // UpdateRef 实现 Remote：S3 条件写（If-Match / If-None-Match）。
+//
+// 阿里云 OSS 的 S3 兼容层不支持 PutObject 条件头（400 NotImplemented），
+// 首次探测到后自动降级为「重新读取校验 + 无条件写」。平台对同一仓库的
+// 归档在控制面串行化，降级后仍保持单写者语义；并发冲突靠重读校验兜底。
 func (s *S3Remote) UpdateRef(ctx context.Context, expected, next Ref) error {
 	key := s.key("refs", "lines.json")
 	body := next.Encode()
-	in := &s3.PutObjectInput{
-		Bucket:        aws.String(s.bucket),
-		Key:           aws.String(key),
-		Body:          bytes.NewReader(body),
-		ContentLength: aws.Int64(int64(len(body))),
-	}
-	if expected.Head == "" {
-		in.IfNoneMatch = aws.String("*")
-	} else {
-		// 先核对内容里的 head（ETag 只能防并发，不能表达业务语义）。
-		cur, err := s.GetRef(ctx)
-		if err != nil {
-			if errors.Is(err, ErrNoRef) {
-				return ErrRemoteMoved
-			}
-			return err
+
+	useCond := !s.condUnsupported.Load()
+	if useCond {
+		in := &s3.PutObjectInput{
+			Bucket:        aws.String(s.bucket),
+			Key:           aws.String(key),
+			Body:          bytes.NewReader(body),
+			ContentLength: aws.Int64(int64(len(body))),
 		}
-		if cur.Head != expected.Head ||
-			(expected.Generation > 0 && cur.Generation != expected.Generation) {
-			return ErrRemoteMoved
-		}
-		// 用调用方 GetRef 时拿到的 ETag 做 CAS；重新读到的 ETag 只能作为
-		// 旧调用方的回退。否则同一 head 的并发 line 更新会互相覆盖。
-		etag := expected.ETag
-		if etag == "" {
-			etag = cur.ETag
-		}
-		if etag == "" {
-			head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
-				Bucket: aws.String(s.bucket), Key: aws.String(key),
-			})
+		if expected.Head == "" {
+			in.IfNoneMatch = aws.String("*")
+		} else {
+			// 先核对内容里的 head（ETag 只能防并发，不能表达业务语义）。
+			cur, err := s.GetRef(ctx)
 			if err != nil {
-				if isNoSuchKey(err) {
+				if errors.Is(err, ErrNoRef) {
 					return ErrRemoteMoved
 				}
 				return err
 			}
-			if head.ETag != nil {
-				etag = *head.ETag
+			if cur.Head != expected.Head ||
+				(expected.Generation > 0 && cur.Generation != expected.Generation) {
+				return ErrRemoteMoved
+			}
+			// 用调用方 GetRef 时拿到的 ETag 做 CAS；重新读到的 ETag 只能作为
+			// 旧调用方的回退。否则同一 head 的并发 line 更新会互相覆盖。
+			etag := expected.ETag
+			if etag == "" {
+				etag = cur.ETag
+			}
+			if etag == "" {
+				head, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{
+					Bucket: aws.String(s.bucket), Key: aws.String(key),
+				})
+				if err != nil {
+					if isNoSuchKey(err) {
+						return ErrRemoteMoved
+					}
+					return err
+				}
+				if head.ETag != nil {
+					etag = *head.ETag
+				}
+			}
+			in.IfMatch = aws.String(etag)
+		}
+		if _, err := s.client.PutObject(ctx, in); err != nil {
+			if isPreconditionFailed(err) {
+				return ErrRemoteMoved
+			}
+			if !isConditionalUnsupported(err) {
+				return err
+			}
+			s.condUnsupported.Store(true)
+			useCond = false
+		} else {
+			return nil
+		}
+	}
+	if !useCond {
+		// 降级路径：重新核对远端指针后再无条件写，尽量缩小并发窗口。
+		cur, err := s.GetRef(ctx)
+		if expected.Head == "" {
+			if err == nil {
+				return ErrRemoteMoved
+			}
+			if !errors.Is(err, ErrNoRef) {
+				return err
+			}
+		} else {
+			if err != nil {
+				if errors.Is(err, ErrNoRef) {
+					return ErrRemoteMoved
+				}
+				return err
+			}
+			if cur.Head != expected.Head ||
+				(expected.Generation > 0 && cur.Generation != expected.Generation) {
+				return ErrRemoteMoved
 			}
 		}
-		in.IfMatch = aws.String(etag)
-	}
-	if _, err := s.client.PutObject(ctx, in); err != nil {
-		if isPreconditionFailed(err) {
-			return ErrRemoteMoved
+		if _, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:        aws.String(s.bucket),
+			Key:           aws.String(key),
+			Body:          bytes.NewReader(body),
+			ContentLength: aws.Int64(int64(len(body))),
+		}); err != nil {
+			return err
 		}
-		return err
 	}
 	return nil
 }
@@ -356,6 +411,10 @@ func isNoSuchKey(err error) bool {
 			return true
 		}
 	}
+	var he interface{ HTTPStatusCode() int }
+	if errors.As(err, &he) && he.HTTPStatusCode() == 404 {
+		return true
+	}
 	return false
 }
 
@@ -367,7 +426,37 @@ func isPreconditionFailed(err error) bool {
 			return true
 		}
 	}
+	var he interface{ HTTPStatusCode() int }
+	if errors.As(err, &he) && he.HTTPStatusCode() == 412 {
+		return true
+	}
 	return false
+}
+
+// isConditionalUnsupported 识别后端不支持 PutObject 条件头（OSS 返回 400
+// NotImplemented / "A header you provided implies functionality that is not
+// implemented"）。
+func isConditionalUnsupported(err error) bool {
+	var ae smithy.APIError
+	code, msg := "", ""
+	if errors.As(err, &ae) {
+		code = ae.ErrorCode()
+		msg = ae.ErrorMessage()
+	}
+	status := 0
+	var he interface{ HTTPStatusCode() int }
+	if errors.As(err, &he) {
+		status = he.HTTPStatusCode()
+	}
+	if status != 400 && status != 501 {
+		return false
+	}
+	if code == "NotImplemented" {
+		return true
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "if-match") || strings.Contains(low, "if-none-match") ||
+		strings.Contains(low, "conditional") || strings.Contains(low, "not implemented")
 }
 
 var _ Remote = (*S3Remote)(nil)

@@ -29,6 +29,19 @@ func collectVersionObjects(r *repo.Repo, versions []hash.ID) (map[cas.ObjectKey]
 	return set, nil
 }
 
+// collectTreeRoots 把若干棵树根及其引用的全部内容对象加入 set。
+func collectTreeRoots(r *repo.Repo, roots []hash.ID, set map[cas.ObjectKey]bool) error {
+	for _, id := range roots {
+		if id.IsZero() {
+			continue
+		}
+		if err := collectTree(r, id, set); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // collectTree 递归收集一棵树及其引用的内容对象。
 func collectTree(r *repo.Repo, id hash.ID, set map[cas.ObjectKey]bool) error {
 	k := cas.ObjectKey{ID: id, Type: codec.TypeTree}

@@ -165,6 +165,42 @@ func (d *DB) CountWorkspaces() (int, error) {
 	return n, err
 }
 
+// ReplaceWorkspaces 原子替换全部工作区行及其派生表（op/conflict/lease/stat_cache 等）。
+// 用于从快照恢复工作区集合：快照中每个工作区的 base_tree 直接是恢复时刻的完整树，
+// 不依赖历史 op-log，因此恢复后 ops_epoch 从 0 开始。
+func (d *DB) ReplaceWorkspaces(list []Workspace) error {
+	return d.withWrite(func(tx *sql.Tx) error {
+		for _, q := range []string{
+			`DELETE FROM stat_cache`,
+			`DELETE FROM op`,
+			`DELETE FROM ws_effective_tree`,
+			`DELETE FROM conflict`,
+			`DELETE FROM lease`,
+			`DELETE FROM resolution`,
+			`DELETE FROM workspace`,
+		} {
+			if _, err := tx.Exec(q); err != nil {
+				return err
+			}
+		}
+		for _, w := range list {
+			if _, err := tx.Exec(
+				`INSERT INTO workspace(id, name, parent_kind, parent_id, base_tree,
+				                       base_version, base_line, task_desc, state, materialize, mounted,
+				                       hidden, kind, landed_ts,
+				                       created_ts, updated_ts, materialized_ts)
+				 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				w.ID, w.Name, w.ParentKind, w.ParentID, w.BaseTree.String(),
+				w.BaseVersion.String(), w.BaseLine, w.TaskDesc, w.State, w.Materialize, boolToInt(w.Mounted),
+				boolToInt(w.Hidden), w.Kind, w.LandedTS,
+				w.CreatedTS, w.UpdatedTS, w.MaterializedTS); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 // UpdateWorkspaceState 更新状态与 updated_ts。
 func (d *DB) UpdateWorkspaceState(id, state string, ts int64) error {
 	return d.withWrite(func(tx *sql.Tx) error {

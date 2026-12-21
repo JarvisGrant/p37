@@ -3,6 +3,7 @@ package remotesync
 import (
 	"context"
 	"errors"
+	"sort"
 )
 
 // PruneRemote 回收远端旧包：保留「最新一个 checkpoint 及其之后的 delta」，
@@ -10,6 +11,8 @@ import (
 //
 // 安全性：checkpoint 含全量对象闭包，因此删掉它之前的 delta 不会丢数据。
 // 远端没有 checkpoint 时不做任何删除（返回 0）。
+// 多 line / 快照模式下包链可能不沿单个 head 推进，因此按 CreatedTS 排序后
+// 保留最新 checkpoint 及之后创建的全部包。
 func PruneRemote(ctx context.Context, remote Remote) (int, int64, error) {
 	ref, err := remote.GetRef(ctx)
 	if err != nil {
@@ -22,12 +25,45 @@ func PruneRemote(ctx context.Context, remote Remote) (int, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	byResult := make(map[string]*Manifest, len(ids))
+	manifests := make([]*Manifest, 0, len(ids))
 	for _, id := range ids {
 		m, err := remote.GetManifest(ctx, id)
 		if err != nil {
 			return 0, 0, err
 		}
+		manifests = append(manifests, m)
+	}
+	if len(ref.Lines) > 0 {
+		sort.Slice(manifests, func(i, j int) bool {
+			if manifests[i].CreatedTS != manifests[j].CreatedTS {
+				return manifests[i].CreatedTS < manifests[j].CreatedTS
+			}
+			return manifests[i].ID < manifests[j].ID
+		})
+		checkpointIdx := -1
+		for i := len(manifests) - 1; i >= 0; i-- {
+			if manifests[i].Kind == "checkpoint" {
+				checkpointIdx = i
+				break
+			}
+		}
+		if checkpointIdx < 0 {
+			return 0, 0, nil
+		}
+		deleted := 0
+		var bytes int64
+		for i := 0; i < checkpointIdx; i++ {
+			if err := remote.DeletePackage(ctx, manifests[i].ID); err != nil {
+				return deleted, bytes, err
+			}
+			deleted++
+			bytes += manifests[i].PayloadBytes
+		}
+		return deleted, bytes, nil
+	}
+
+	byResult := make(map[string]*Manifest, len(manifests))
+	for _, m := range manifests {
 		byResult[m.ResultVersion] = m
 	}
 
