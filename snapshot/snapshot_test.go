@@ -74,6 +74,9 @@ func TestSnapshotPushDeltaAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(r.WS.Dir(w.ID), "unlanded.txt"), "keep me too\n")
+	writeFile(t, filepath.Join(root, ".p37", "config.toml"), "[events]\nunix_socket = \"/srv/repos/.p36/p37-events.sock\"\n")
+	writeFile(t, filepath.Join(root, ".p37", "repo.json"), `{"id":"repo_test","name":"vol1"}`)
+	writeFile(t, filepath.Join(root, ".p37ignore"), "node_modules/\n")
 
 	cfg := Config{Backend: "dir", Dir: t.TempDir(), Prefix: "vol1"}
 	ctx := context.Background()
@@ -158,6 +161,16 @@ func TestSnapshotPushDeltaAndRestore(t *testing.T) {
 	}
 	if _, err := rr.DB.GetVersion(head); err != nil {
 		t.Fatalf("restored head version missing: %v", err)
+	}
+	// 控制文件（平台注入的配置、身份锚、忽略规则）必须原样恢复。
+	if got := readFile(t, filepath.Join(restoreRoot, ".p37", "config.toml")); !strings.Contains(got, "p37-events.sock") {
+		t.Fatalf("restored config.toml = %q", got)
+	}
+	if got := readFile(t, filepath.Join(restoreRoot, ".p37", "repo.json")); !strings.Contains(got, "repo_test") {
+		t.Fatalf("restored repo.json = %q", got)
+	}
+	if got := readFile(t, filepath.Join(restoreRoot, ".p37ignore")); got != "node_modules/\n" {
+		t.Fatalf("restored .p37ignore = %q", got)
 	}
 	// 恢复后还能继续创建版本。
 	if _, err := rr.CreateLine("agent/session/s2", "main", false); err != nil {

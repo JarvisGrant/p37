@@ -118,6 +118,10 @@ func Push(ctx context.Context, repoRoot string, cfg Config) (*PushResult, error)
 	if err != nil {
 		return nil, err
 	}
+	repoFiles, err := captureRepoFiles(repoRoot)
+	if err != nil {
+		return nil, err
+	}
 	if err := r.Store.Flush(); err != nil {
 		return nil, err
 	}
@@ -125,7 +129,7 @@ func Push(ctx context.Context, repoRoot string, cfg Config) (*PushResult, error)
 	if err != nil {
 		return nil, err
 	}
-	m, err := remotesync.PrepareSnapshot(ctx, r, remote, rcfg.RemoteOptions(), true, cfg.Full, workspaces, treeIDs)
+	m, err := remotesync.PrepareSnapshot(ctx, r, remote, rcfg.RemoteOptions(), true, cfg.Full, workspaces, treeIDs, repoFiles)
 	if err != nil && !errors.Is(err, remotesync.ErrUpToDate) && !errors.Is(err, remotesync.ErrNothingToPackage) {
 		return nil, err
 	}
@@ -287,6 +291,11 @@ func Restore(ctx context.Context, repoRoot string, cfg Config) (*RestoreResult, 
 		}
 	}
 	out := &RestoreResult{Head: ref.Head, Packages: imported, Objects: objects}
+	if latestMeta != nil {
+		if err := restoreRepoFiles(repoRoot, latestMeta.RepoFiles); err != nil {
+			return nil, err
+		}
+	}
 	if latestMeta != nil && latestMeta.WorkspaceSnapshot {
 		list := make([]meta.Workspace, 0, len(latestMeta.Workspaces))
 		for _, mw := range latestMeta.Workspaces {
@@ -344,6 +353,60 @@ func Restore(ctx context.Context, repoRoot string, cfg Config) (*RestoreResult, 
 		out.Workspaces = len(list)
 	}
 	return out, nil
+}
+
+// repoControlFiles 是随快照保存的仓库根控制文件白名单。
+// 恢复时只写回这些文件，避免远端元数据携带任意路径。
+var repoControlFiles = []string{
+	".p37/config.toml",
+	".p37/repo.json",
+	".p37/init.json",
+	".p37ignore",
+}
+
+func captureRepoFiles(root string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, rel := range repoControlFiles {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		b, err := os.ReadFile(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("snapshot: 读取控制文件 %s: %w", rel, err)
+		}
+		if len(b) > 1<<20 {
+			return nil, fmt.Errorf("snapshot: 控制文件 %s 过大（%d 字节）", rel, len(b))
+		}
+		out[rel] = string(b)
+	}
+	return out, nil
+}
+
+func restoreRepoFiles(root string, files map[string]string) error {
+	allowed := make(map[string]bool, len(repoControlFiles))
+	for _, rel := range repoControlFiles {
+		allowed[rel] = true
+	}
+	for rel, content := range files {
+		if !allowed[rel] {
+			continue
+		}
+		target := filepath.Join(root, filepath.FromSlash(rel))
+		dirMode := os.FileMode(0o755)
+		fileMode := os.FileMode(0o644)
+		if strings.HasPrefix(rel, ".p37/") {
+			dirMode = 0o700
+			fileMode = 0o600
+		}
+		if err := os.MkdirAll(filepath.Dir(target), dirMode); err != nil {
+			return err
+		}
+		if err := os.WriteFile(target, []byte(content), fileMode); err != nil {
+			return fmt.Errorf("snapshot: 恢复控制文件 %s: %w", rel, err)
+		}
+	}
+	return nil
 }
 
 // captureWorkspaces 把每个活跃工作区的当前磁盘内容采集为 CAS 树。

@@ -185,11 +185,11 @@ func prepareLocked(r *repo.Repo, opt Options, force, full bool) (*Manifest, erro
 //   - 支持多 line：base 对象闭包取远端 ref 中各 line head 与上次工作区树；
 //   - 可附带工作区快照元数据及其树根对象；
 //   - 只有元数据变化、没有新对象时也生成合法的空 payload 包。
-func PrepareSnapshot(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID) (*Manifest, error) {
+func PrepareSnapshot(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID, repoFiles map[string]string) (*Manifest, error) {
 	opt = opt.withDefaults(r.Root)
 	var out *Manifest
 	err := r.WithExclusive(func() error {
-		m, err := prepareSnapshotLocked(ctx, r, remote, opt, force, full, workspaces, workspaceTrees)
+		m, err := prepareSnapshotLocked(ctx, r, remote, opt, force, full, workspaces, workspaceTrees, repoFiles)
 		if err != nil {
 			return err
 		}
@@ -199,7 +199,7 @@ func PrepareSnapshot(ctx context.Context, r *repo.Repo, remote Remote, opt Optio
 	return out, err
 }
 
-func prepareSnapshotLocked(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID) (*Manifest, error) {
+func prepareSnapshotLocked(ctx context.Context, r *repo.Repo, remote Remote, opt Options, force, full bool, workspaces []MetaWorkspace, workspaceTrees []hash.ID, repoFiles map[string]string) (*Manifest, error) {
 	// 本地所有未删除 line 的 head。
 	ls, err := r.Lines()
 	if err != nil {
@@ -360,6 +360,9 @@ func prepareSnapshotLocked(ctx context.Context, r *repo.Repo, remote Remote, opt
 	}
 	pm.WorkspaceSnapshot = true
 	pm.Workspaces = workspaces
+	if len(repoFiles) > 0 {
+		pm.RepoFiles = repoFiles
+	}
 	metaBytes, err := pm.Encode()
 	if err != nil {
 		return nil, err

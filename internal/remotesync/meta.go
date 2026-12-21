@@ -81,6 +81,9 @@ type PackageMeta struct {
 	// 快照时刻全部活跃工作区的完整列表（含空列表表示没有工作区）。
 	WorkspaceSnapshot bool            `json:"workspace_snapshot,omitempty"`
 	Workspaces        []MetaWorkspace `json:"workspaces,omitempty"`
+	// RepoFiles 是仓库根的小型控制文件（.p37/config.toml、.p37/repo.json、
+	// .p37/init.json、.p37ignore），恢复时原样写回，避免平台注入的配置/身份锚丢失。
+	RepoFiles map[string]string `json:"repo_files,omitempty"`
 }
 
 // ReadMeta 读取并校验包目录内的 meta.json。
