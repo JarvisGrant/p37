@@ -118,6 +118,11 @@ func TestSnapshotPushDeltaAndRestore(t *testing.T) {
 	}
 
 	// 空目录恢复：line、版本文件、工作区未落地内容都要恢复。
+	defOrig, _ := r.DB.DefaultLine()
+	wantHead, herr := r.DB.LineHead(defOrig)
+	if herr != nil || wantHead.IsZero() {
+		t.Fatalf("original default head = %v, %v", wantHead, herr)
+	}
 	restoreRoot := t.TempDir()
 	res, err := Restore(ctx, restoreRoot, cfg)
 	if err != nil {
@@ -153,14 +158,27 @@ func TestSnapshotPushDeltaAndRestore(t *testing.T) {
 	if got != "keep me too\nchanged line\n" {
 		t.Fatalf("restored unlanded = %q", got)
 	}
-	// 默认 line 应恢复为含新版本的 head。
+	// 默认 line 应恢复为远端最新 head（不能停留在空仓库 init 版本）。
 	def, _ := rr.DB.DefaultLine()
 	head, err := rr.DB.LineHead(def)
 	if err != nil || head.IsZero() {
 		t.Fatalf("restored head=%v err=%v", head, err)
 	}
+	if head != wantHead {
+		t.Fatalf("restored default head=%s want %s", head, wantHead)
+	}
 	if _, err := rr.DB.GetVersion(head); err != nil {
 		t.Fatalf("restored head version missing: %v", err)
+	}
+	if st, serr := rr.Status(); serr != nil || st.VersionCount < 2 {
+		t.Fatalf("restored version count=%d err=%v", st.VersionCount, serr)
+	}
+	if _, ok, herr := rr.Head(); herr != nil || !ok || head.String() == "" {
+		t.Fatalf("restored repo head missing: %v", herr)
+	}
+	curHead, ok, _ := rr.Head()
+	if !ok || curHead != wantHead {
+		t.Fatalf("restored repo mainline=%s want %s", curHead, wantHead)
 	}
 	// 控制文件（平台注入的配置、身份锚、忽略规则）必须原样恢复。
 	if got := readFile(t, filepath.Join(restoreRoot, ".p37", "config.toml")); !strings.Contains(got, "p37-events.sock") {

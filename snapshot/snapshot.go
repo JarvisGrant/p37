@@ -288,18 +288,8 @@ func Restore(ctx context.Context, repoRoot string, cfg Config) (*RestoreResult, 
 	if _, err := remotesync.ApplyLineRefs(r, ref); err != nil {
 		return nil, err
 	}
-	def, _ := r.DB.DefaultLine()
-	if head, herr := r.DB.LineHead(def); herr == nil && !head.IsZero() {
-		cur, ok, _ := r.Head()
-		if !ok || cur != head {
-			epoch := uint64(0)
-			if v, verr := r.DB.GetVersion(head); verr == nil {
-				epoch = v.Epoch
-			}
-			if err := r.AdvanceHead(head, epoch); err != nil {
-				return nil, err
-			}
-		}
+	if err := restoreSnapshotLines(r, ref); err != nil {
+		return nil, err
 	}
 	out := &RestoreResult{Head: ref.Head, Packages: imported, Objects: objects}
 	if latestMeta != nil {
@@ -372,6 +362,91 @@ func Restore(ctx context.Context, repoRoot string, cfg Config) (*RestoreResult, 
 		}
 	}
 	return out, nil
+}
+
+// restoreSnapshotLines 以远端 ref 为准恢复 line 表。
+//
+// 空目录 restore 时 repo.Init 会先创建一条指向全新 p37-init 版本的默认 line，
+// 它与远端历史没有祖先关系，ApplyLineRefs 会按“分叉”跳过默认 line。这里显式
+// 把默认 line 推进到 ref.Head（AdvanceHead 允许替换空的 init 版本并顺带修正
+// repo.version_count），再把其余命名 line 的 head/protected 强制对齐 ref。
+func restoreSnapshotLines(r *repo.Repo, ref remotesync.Ref) error {
+	def := strings.TrimSpace(ref.DefaultLine)
+	if def == "" {
+		def, _ = r.DB.DefaultLine()
+	}
+	if def == "" {
+		def = "main"
+	}
+	if headStr := strings.TrimSpace(ref.Head); headStr != "" {
+		target, err := hash.Parse(headStr)
+		if err != nil {
+			return fmt.Errorf("snapshot: default head 非法: %w", err)
+		}
+		if !target.IsZero() {
+			if _, verr := r.DB.GetVersion(target); verr != nil {
+				return fmt.Errorf("snapshot: default head %s 不在本地: %w", target, verr)
+			}
+			if l, lerr := r.DB.GetLine(def); lerr == nil && l.DeletedTS == 0 {
+				_ = r.DB.SetDefaultLine(def)
+			}
+			curHead, _ := r.DB.LineHead(def)
+			epoch := uint64(0)
+			if v, verr := r.DB.GetVersion(target); verr == nil {
+				epoch = v.Epoch
+			}
+			if curHead != target {
+				if err := r.AdvanceHead(target, epoch); err != nil {
+					return err
+				}
+			} else if chain, cerr := r.DB.VersionChain(target); cerr == nil {
+				// head 已经对齐时也修正 repo.version_count（例如恢复进已有空仓库）。
+				_ = r.DB.SetMainlineHead(target, int64(len(chain)), epoch)
+			}
+		}
+	}
+	now := meta.NowMS()
+	for name, lr := range ref.Lines {
+		if lr.DeletedTS != 0 || strings.TrimSpace(name) == "" {
+			continue
+		}
+		head, err := hash.Parse(lr.Head)
+		if err != nil || head.IsZero() {
+			if err != nil {
+				return fmt.Errorf("snapshot: line %s head 非法: %w", name, err)
+			}
+			continue
+		}
+		if _, verr := r.DB.GetVersion(head); verr != nil {
+			return fmt.Errorf("snapshot: line %s head %s 不在本地: %w", name, head, verr)
+		}
+		cur, gerr := r.DB.GetLine(name)
+		if gerr != nil {
+			from, _ := hash.Parse(lr.CreatedFrom)
+			if from.IsZero() {
+				from = head
+			}
+			if _, verr := r.DB.GetVersion(from); verr != nil {
+				from = head
+			}
+			if err := r.DB.CreateLine(name, head, from, lr.Protected, now); err != nil {
+				return err
+			}
+			continue
+		}
+		if cur.Head != head {
+			if err := r.DB.SetLineHead(name, head, now); err != nil {
+				return err
+			}
+		}
+		if cur.Protected != lr.Protected {
+			_ = r.DB.SetLineProtected(name, lr.Protected, now)
+		}
+	}
+	if l, lerr := r.DB.GetLine(def); lerr == nil && l.DeletedTS == 0 {
+		_ = r.DB.SetDefaultLine(def)
+	}
+	return nil
 }
 
 // repoControlFiles 是随快照保存的仓库根控制文件白名单。
