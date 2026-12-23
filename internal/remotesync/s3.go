@@ -75,6 +75,13 @@ func NewS3Remote(ctx context.Context, c S3Config) (*S3Remote, error) {
 		opts = append(opts, awsconfig.WithCredentialsProvider(
 			credentials.NewStaticCredentialsProvider(c.AccessKey, c.SecretKey, c.SessionToken)))
 	}
+	mark, err := socketMarkFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	if mark != 0 {
+		opts = append(opts, awsconfig.WithHTTPClient(newMarkedHTTPClient(mark)))
+	}
 	cfg, err := awsconfig.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
