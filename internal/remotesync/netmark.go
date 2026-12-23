@@ -13,9 +13,8 @@ import (
 
 // EnvSocketMark 控制 S3 出站 socket 的 SO_MARK。
 //
-// P36 Agent 在宿主执行应用卷快照（p37 snapshot push/restore）时把它设为 0x36，
-// 配合节点上的 `ip rule fwmark 0x36 lookup main priority 100` 让流量强制走主路由，
-// 不进入 mihomo TUN，也不依赖 fake-ip 的域名反向映射，确保宿主到 OSS 不经代理。
+// 部署环境需要按主机路由策略指定 S3 出站路径时，可通过该环境变量传入非零 mark；
+// 未设置或为 0 时保持默认行为。具体路由规则由运行环境配置。
 const EnvSocketMark = "P37_SOCKET_MARK"
 
 func socketMarkFromEnv() (int, error) {
@@ -31,9 +30,9 @@ func socketMarkFromEnv() (int, error) {
 }
 
 // newMarkedHTTPClient 构造带 socket mark 的 S3 HTTP 客户端：
-//   - TCP 与 DNS 查询的 socket 都打 SO_MARK，配合 fwmark 规则走主路由；
-//   - 不走环境变量代理，避免被 HTTP(S)_PROXY 重新带回代理/TUN；
-//   - DNS 解析同样走带 mark 的 socket，不依赖 mihomo 的 fake-ip 映射。
+//   - TCP 与 DNS 查询的 socket 都打 SO_MARK，便于运行环境按标记路由；
+//   - 不走环境变量代理，避免被 HTTP(S)_PROXY 重新带回代理；
+//   - DNS 解析同样走带 mark 的 socket，不依赖外部代理的域名映射。
 func newMarkedHTTPClient(mark int) *http.Client {
 	control := socketMarkControl(mark)
 	resolver := &net.Resolver{
@@ -73,7 +72,7 @@ func dialWithResolver(ctx context.Context, dialer *net.Dialer, resolver *net.Res
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("remotesync: 解析 %q 未得到任何地址", host)
 	}
-	// IPv4 优先，与 P36 Agent 的出站策略保持一致（避免 IPv6 半残宿主直接失败）。
+	// IPv4 优先，兼容 IPv6 不可用的运行环境。
 	ordered := make([]net.IPAddr, 0, len(ips))
 	for _, ip := range ips {
 		if ip.IP.To4() != nil {

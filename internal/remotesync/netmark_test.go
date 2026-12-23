@@ -56,7 +56,7 @@ func TestNewMarkedHTTPClientDisablesProxy(t *testing.T) {
 func TestNewS3RemoteRejectsInvalidSocketMark(t *testing.T) {
 	t.Setenv(EnvSocketMark, "bogus")
 	if _, err := NewS3Remote(context.Background(), S3Config{
-		Endpoint: "https://s3.oss-cn-shenzhen.aliyuncs.com", Region: "cn-shenzhen",
+		Endpoint: "https://s3.example.com", Region: "us-east-1",
 		Bucket: "b", PathStyle: false, AccessKey: "ak", SecretKey: "sk",
 	}); err == nil {
 		t.Fatal("expected invalid socket mark error")
