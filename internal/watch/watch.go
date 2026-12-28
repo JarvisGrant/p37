@@ -255,7 +255,9 @@ func (w *Watcher) ignoredEvent(wsID string, st *wsState, p, rel string) bool {
 	if isDir {
 		return false
 	}
-	return w.sync.Ignored(wsID, rel, false)
+	// 删除/改名事件的 lstat 可能已经失败，无法从磁盘判断原本是文件还是目录：
+	// 任一形态被 ignore 都不应标脏工作区。
+	return w.sync.Ignored(wsID, rel, false) || w.sync.Ignored(wsID, rel, true)
 }
 
 // onEvent 把一个 fs 事件归到某个工作区并推迟 debounce。

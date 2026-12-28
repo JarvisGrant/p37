@@ -316,6 +316,14 @@ func TestWatcherSkipsIgnoredPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(250 * time.Millisecond)
+	// 删除/移动被忽略目录本身也不触发采集（lstat 已失败的场景）。
+	if err := os.RemoveAll(filepath.Join(dir, "dist")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "build.log")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
 	if n := f.count("ws_1"); n != before {
 		t.Fatalf("忽略路径触发了采集：%d -> %d", before, n)
 	}
