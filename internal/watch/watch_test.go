@@ -6,13 +6,16 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/chenyiwen/p37/internal/tree"
 )
 
 // fakeSyncer 记录 Sync 调用，并允许测试随时改变「应当活跃的工作区」集合。
 type fakeSyncer struct {
-	mu    sync.Mutex
-	live  map[string]string
-	calls map[string]int
+	mu     sync.Mutex
+	live   map[string]string
+	calls  map[string]int
+	ignore *tree.Ignore
 }
 
 func newFake() *fakeSyncer {
@@ -24,6 +27,17 @@ func (f *fakeSyncer) Sync(wsID string) error {
 	defer f.mu.Unlock()
 	f.calls[wsID]++
 	return nil
+}
+
+func (f *fakeSyncer) Ignored(wsID, rel string, isDir bool) bool {
+	_ = wsID
+	f.mu.Lock()
+	ig := f.ignore
+	f.mu.Unlock()
+	if ig == nil {
+		return false
+	}
+	return ig.Match(rel, isDir)
 }
 
 func (f *fakeSyncer) LiveWorkspaces() (map[string]string, error) {
@@ -259,4 +273,56 @@ func TestHasPrefixDir(t *testing.T) {
 			t.Errorf("hasPrefixDir(%q,%q) = %v，期望 %v", c.p, c.root, got, c.want)
 		}
 	}
+}
+
+// TestWatcherSkipsIgnoredPaths 断言被 ignore 的目录和文件不注册监听、不触发采集。
+func TestWatcherSkipsIgnoredPaths(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"node_modules/pkg", ".next/cache", "src"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := newFake()
+	ig, err := tree.NewIgnore(true, []string{".next/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ignore = ig
+	f.set("ws_1", dir)
+	newTestWatcher(t, f, Options{Debounce: 40 * time.Millisecond})
+	time.Sleep(200 * time.Millisecond)
+	before := f.count("ws_1")
+
+	// 已有忽略目录里的改动不触发采集。
+	for i := 0; i < 10; i++ {
+		if err := os.WriteFile(filepath.Join(dir, "node_modules", "pkg", "a.js"), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".next", "cache", "b"), []byte("y"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 根目录下的忽略文件事件也要过滤。
+	if err := os.WriteFile(filepath.Join(dir, "build.log"), []byte("log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 新建被忽略目录及内部文件不能触发采集。
+	if err := os.MkdirAll(filepath.Join(dir, "dist", "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := os.WriteFile(filepath.Join(dir, "dist", "assets", "out.js"), []byte("z"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	if n := f.count("ws_1"); n != before {
+		t.Fatalf("忽略路径触发了采集：%d -> %d", before, n)
+	}
+
+	// 普通 tracked 文件仍然正常工作。
+	if err := os.WriteFile(filepath.Join(dir, "src", "app.ts"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "tracked 文件触发采集", 5*time.Second, func() bool { return f.count("ws_1") > before })
 }

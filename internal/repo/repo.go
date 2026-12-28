@@ -728,6 +728,20 @@ func (r *Repo) LiveWorkspaces() (map[string]string, error) {
 	return out, nil
 }
 
+// Ignored 报告工作区内的仓库相对路径是否被 ignore 规则排除。
+// watcher 与 capture 共用同一份规则，避免监听集合和采集集合分叉。
+func (r *Repo) Ignored(wsID, rel string, isDir bool) bool {
+	_ = wsID
+	if r == nil || r.Ignore == nil {
+		return false
+	}
+	rel = filepath.ToSlash(strings.TrimPrefix(rel, "/"))
+	if rel == "" || rel == "." {
+		return false
+	}
+	return r.Ignore.Match(rel, isDir)
+}
+
 // Head 返回主干 head。
 func (r *Repo) Head() (hash.ID, bool, error) { return r.DB.Head() }
 

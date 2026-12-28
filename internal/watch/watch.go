@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +31,9 @@ type Syncer interface {
 	//
 	// 由调用方（repo）提供，因此本包不需要依赖 meta 包。
 	LiveWorkspaces() (map[string]string, error)
+	// Ignored 报告工作区内的仓库相对路径是否被 ignore 规则排除。
+	// watcher 必须和采集使用同一份规则：被忽略的目录不监听、事件不标脏。
+	Ignored(wsID, rel string, isDir bool) bool
 }
 
 // Options 控制 watcher 的行为。
@@ -209,15 +213,65 @@ func (w *Watcher) loop() {
 	}
 }
 
+// workspaceRel 把绝对路径转成相对工作区根、斜杠分隔的路径。
+// 返回 false 表示路径不在工作区根之下。
+func (w *Watcher) workspaceRel(st *wsState, p string) (string, bool) {
+	rel, err := filepath.Rel(st.dir, p)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." {
+		return ".", true
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
+// ignoredEvent 用与采集相同的 ignore 规则过滤路径。
+//
+// 目录自身被忽略时直接跳过；文件则检查祖先目录和自身。这样即使根目录
+// 收到被忽略目录的 Create/Remove 事件，或偶尔收到其子项事件，也不会把
+// 工作区标脏。lstat 只用于区分文件/目录，失败时按文件规则处理，避免把
+// 同名 tracked 文件的删除事件误吞掉。
+func (w *Watcher) ignoredEvent(wsID string, st *wsState, p, rel string) bool {
+	if rel == "." {
+		return false
+	}
+	isDir := false
+	if fi, err := os.Lstat(p); err == nil {
+		isDir = fi.IsDir()
+	}
+	if isDir && w.sync.Ignored(wsID, rel, true) {
+		return true
+	}
+	parts := strings.Split(rel, "/")
+	for i := 1; i < len(parts); i++ {
+		if w.sync.Ignored(wsID, strings.Join(parts[:i], "/"), true) {
+			return true
+		}
+	}
+	if isDir {
+		return false
+	}
+	return w.sync.Ignored(wsID, rel, false)
+}
+
 // onEvent 把一个 fs 事件归到某个工作区并推迟 debounce。
 func (w *Watcher) onEvent(ev fsnotify.Event) {
 	p := ev.Name
-
 	// 新建目录：补挂监听（递归），否则子目录里的改动会漏掉。
+	// 被忽略的目录绝不进入监听集合。
 	if ev.Op&fsnotify.Create != 0 {
 		if fi, err := os.Lstat(p); err == nil && fi.IsDir() {
 			if wsID, ok := w.ownerOf(p); ok {
-				_ = w.addRecursive(wsID, p)
+				if st := w.ws[wsID]; st != nil {
+					if rel, ok := w.workspaceRel(st, p); ok &&
+						(rel == "." || !w.sync.Ignored(wsID, rel, true)) {
+						_ = w.addRecursive(wsID, p)
+					}
+				}
 			}
 		}
 	}
@@ -229,6 +283,24 @@ func (w *Watcher) onEvent(ev fsnotify.Event) {
 	st := w.ws[wsID]
 	if st == nil {
 		return
+	}
+	rel, ok := w.workspaceRel(st, p)
+	if !ok {
+		return
+	}
+	if w.ignoredEvent(wsID, st, p, rel) {
+		// 若被忽略路径原本登记过监听（例如规则变化前的旧登记），删除/移走时清掉。
+		if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+			if _, watched := w.byDir[p]; watched {
+				w.forgetTree(p)
+			}
+		}
+		return
+	}
+	if ev.Op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+		if _, watched := w.byDir[p]; watched && rel != "." {
+			w.forgetTree(p)
+		}
 	}
 	st.dirty = true
 	st.due = time.Now().Add(w.opt.Debounce)
@@ -295,7 +367,9 @@ func (w *Watcher) reconcile() {
 }
 
 // addRecursive 递归登记一个目录树。
+// 子目录按与采集相同的 ignore 规则剪枝：不监听、不登记被忽略目录。
 func (w *Watcher) addRecursive(wsID, root string) error {
+	st := w.ws[wsID]
 	w.byDir[root] = wsID
 	if err := w.fsw.Add(root); err != nil {
 		// 目录可能刚被删掉；这不是致命错误。
@@ -315,12 +389,28 @@ func (w *Watcher) addRecursive(wsID, root string) error {
 		if !d.IsDir() || p == root {
 			return nil
 		}
+		if st != nil {
+			if rel, ok := w.workspaceRel(st, p); ok && w.sync.Ignored(wsID, rel, true) {
+				return fs.SkipDir
+			}
+		}
 		w.byDir[p] = wsID
 		if aerr := w.fsw.Add(p); aerr != nil {
 			delete(w.byDir, p)
 		}
 		return nil
 	})
+}
+
+// forgetTree 摘掉 root 及其后代在工作区内的目录监听登记。
+// 只清理 byDir 中属于该子树的条目，不碰工作区根以外的监听。
+func (w *Watcher) forgetTree(root string) {
+	for dir := range w.byDir {
+		if dir == root || hasPrefixDir(dir, root) {
+			_ = w.fsw.Remove(dir)
+			delete(w.byDir, dir)
+		}
+	}
 }
 
 // removeWatches 摘掉一个目录树的全部监听。
